@@ -554,14 +554,24 @@ def _is_link(info: os.stat_result) -> bool:
     )
 
 
-def clean_test_files(work: Path, created: list[Path] | None = None) -> None:
+def _check_directory(work: Path, original: os.stat_result | None) -> os.stat_result:
+    info = work.lstat()
+    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"拒绝操作链接或非目录路径 {work}")
+    if original is not None and not os.path.samestat(original, info):
+        raise OSError(f"测试目录已被替换 {work}")
+    return info
+
+
+def clean_test_files(work: Path, created: dict[Path, os.stat_result] | None = None,
+                     original: os.stat_result | None = None) -> None:
     """仅删除本次创建的块。手动清理时还要核对旧块的文件名和完整块头。"""
     try:
-        info = work.lstat()
+        directory = _check_directory(work, original)
     except FileNotFoundError:
+        if original is not None:
+            raise
         return
-    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-        raise OSError(f"拒绝清理链接或非目录路径 {work}")
     paths = created if created is not None else list(work.iterdir())
     for path in paths:
         try:
@@ -570,26 +580,32 @@ def clean_test_files(work: Path, created: list[Path] | None = None) -> None:
             continue
         if _is_link(info) or not stat.S_ISREG(info.st_mode):
             continue
-        if created is None:
+        if created is not None:
+            if not os.path.samestat(created[path], info):
+                continue
+        else:
             match = re.fullmatch(r"chunk_([0-9]{5,})\.bin", path.name)
             if not match or not CHUNK_MIN <= info.st_size <= CHUNK_MAX:
                 continue
             with path.open("rb") as f:
                 if f.read(HDR) != _chunk_header(int(match[1]), info.st_size):
                     continue
+        _check_directory(work, directory)
         path.unlink()
+    _check_directory(work, directory)
     work.rmdir()  # 有其他文件时保留目录并报告清理未完成
 
 
 def run_test(dev: Device, mode: str, limit_gb: int = 0) -> Result:
     work = Path(dev.letter + ":\\") / FOLDER
     work.mkdir()  # 不复用上次残留的目录或用户的同名目录
-    created: list[Path] = []
+    directory = _check_directory(work, None)
+    created: dict[Path, os.stat_result] = {}
     try:
-        return _run_in_directory(dev, mode, limit_gb, work, created)
+        return _run_in_directory(dev, mode, limit_gb, work, directory, created)
     finally:
         try:
-            clean_test_files(work, created)
+            clean_test_files(work, created, directory)
         except OSError as e:
             console.print(f"[yellow]清理未完成，请检查 {work} 中的残留文件。{e}[/]")
         else:
@@ -597,7 +613,7 @@ def run_test(dev: Device, mode: str, limit_gb: int = 0) -> Result:
 
 
 def _run_in_directory(dev: Device, mode: str, limit_gb: int, work: Path,
-                      created: list[Path]) -> Result:
+                      directory: os.stat_result, created: dict[Path, os.stat_result]) -> Result:
     free = shutil.disk_usage(work)[2]
     if limit_gb:
         budget = min(limit_gb << 30, int(free * 0.9))
@@ -620,9 +636,10 @@ def _run_in_directory(dev: Device, mode: str, limit_gb: int, work: Path,
             for i in range(n):
                 data = make_chunk(i, chunk)          # 生成不计入耗时
                 p = work / f"chunk_{i:05d}.bin"
+                _check_directory(work, directory)
                 t0 = time.time()
                 with open(p, "xb", buffering=0) as f:
-                    created.append(p)
+                    created[p] = os.fstat(f.fileno())
                     if f.write(data) != chunk:
                         raise OSError("测试块未完整写入")
                     f.flush()
