@@ -26,7 +26,9 @@ import ctypes
 import json
 import mmap
 import os
+import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -122,6 +124,10 @@ def _buffer(size: int) -> bytearray:
     return buf
 
 
+def _chunk_header(idx: int, size: int) -> bytes:
+    return f"SSD_VERIFY|idx={idx}|size={size}|sent={SENTINELS}|".encode().ljust(HDR, b"\0")
+
+
 def make_chunk(idx: int, size: int) -> bytearray:
     """生成第 idx 块。块头 + 16 个散布哨兵都写入本块序号。
 
@@ -130,8 +136,7 @@ def make_chunk(idx: int, size: int) -> bytearray:
     返回共享缓冲区，调用方须立即写盘后再生成下一块。
     """
     buf = _buffer(size)
-    head = f"SSD_VERIFY|idx={idx}|size={size}|sent={SENTINELS}|".encode()
-    buf[0:HDR] = head.ljust(HDR, b"\0")
+    buf[0:HDR] = _chunk_header(idx, size)
     for k, off in enumerate(_sentinel_offsets(size)):
         buf[off:off + SENT_LEN] = f"<SENT|idx={idx}|k={k}>".encode().ljust(SENT_LEN, b"=")
     return buf
@@ -543,12 +548,73 @@ def confirm(dev: Device, mode: str) -> bool:
     return Confirm.ask("开始测试吗", default=True)
 
 
-def run_test(dev: Device, mode: str, limit_gb: int = 0) -> Result:
-    root = Path(dev.letter + ":\\")
-    work = root / FOLDER
-    work.mkdir(exist_ok=True)
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
-    free = shutil.disk_usage(root)[2]
+
+def _check_directory(work: Path, original: os.stat_result | None) -> os.stat_result:
+    info = work.lstat()
+    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"拒绝操作链接或非目录路径 {work}")
+    if original is not None and not os.path.samestat(original, info):
+        raise OSError(f"测试目录已被替换 {work}")
+    return info
+
+
+def clean_test_files(work: Path, created: dict[Path, os.stat_result] | None = None,
+                     original: os.stat_result | None = None) -> None:
+    """仅删除本次创建的块。手动清理时还要核对旧块的文件名和完整块头。"""
+    try:
+        directory = _check_directory(work, original)
+    except FileNotFoundError:
+        if original is not None:
+            raise
+        return
+    paths = created if created is not None else list(work.iterdir())
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+            continue
+        if created is not None:
+            if not os.path.samestat(created[path], info):
+                continue
+        else:
+            match = re.fullmatch(r"chunk_([0-9]{5,})\.bin", path.name)
+            if not match or not CHUNK_MIN <= info.st_size <= CHUNK_MAX:
+                continue
+            with path.open("rb") as f:
+                if f.read(HDR) != _chunk_header(int(match[1]), info.st_size):
+                    continue
+        _check_directory(work, directory)
+        path.unlink()
+    _check_directory(work, directory)
+    work.rmdir()  # 有其他文件时保留目录并报告清理未完成
+
+
+def run_test(dev: Device, mode: str, limit_gb: int = 0) -> Result:
+    work = Path(dev.letter + ":\\") / FOLDER
+    work.mkdir()  # 不复用上次残留的目录或用户的同名目录
+    directory = _check_directory(work, None)
+    created: dict[Path, os.stat_result] = {}
+    try:
+        return _run_in_directory(dev, mode, limit_gb, work, directory, created)
+    finally:
+        try:
+            clean_test_files(work, created, directory)
+        except OSError as e:
+            console.print(f"[yellow]清理未完成，请检查 {work} 中的残留文件。{e}[/]")
+        else:
+            console.print("[green]已清理本次测试文件[/]")
+
+
+def _run_in_directory(dev: Device, mode: str, limit_gb: int, work: Path,
+                      directory: os.stat_result, created: dict[Path, os.stat_result]) -> Result:
+    free = shutil.disk_usage(work)[2]
     if limit_gb:
         budget = min(limit_gb << 30, int(free * 0.9))
     elif mode == "quick":
@@ -570,9 +636,12 @@ def run_test(dev: Device, mode: str, limit_gb: int = 0) -> Result:
             for i in range(n):
                 data = make_chunk(i, chunk)          # 生成不计入耗时
                 p = work / f"chunk_{i:05d}.bin"
+                _check_directory(work, directory)
                 t0 = time.time()
-                with open(p, "wb", buffering=0) as f:
-                    f.write(data)
+                with open(p, "xb", buffering=0) as f:
+                    created[p] = os.fstat(f.fileno())
+                    if f.write(data) != chunk:
+                        raise OSError("测试块未完整写入")
                     f.flush()
                     os.fsync(f.fileno())             # 绕过系统缓存，测真实落盘
                 dt = max(time.time() - t0, 1e-6)
@@ -616,9 +685,6 @@ def run_test(dev: Device, mode: str, limit_gb: int = 0) -> Result:
             live.update(view.render())
         res.read_seconds = time.time() - t_start
 
-    console.print("\n[bright_black]清理测试文件…[/]", end="")
-    shutil.rmtree(work, ignore_errors=True)
-    console.print(" [green]完成，空间已归还[/]")
     return res
 
 
@@ -634,6 +700,10 @@ def build_advice(res: Result, dev: Device) -> tuple[str, str, list[str]]:
                 ["这是扩容盘或坏盘的直接证据，保留本报告作为凭证。",
                  "不要再往这块盘存任何重要数据。",
                  "7 天无理由期内退货；超期可依据本报告主张「描述不符」。"])
+
+    if res.aborted_reason:
+        return ("WARN", f"写入提前中断，仅校验了 {human(res.written_bytes)}。",
+                [f"中断原因：{res.aborted_reason}。请排查后重新测试。"])
 
     nominal = dev.nominal_bytes or dev.fs_total
     coverage = res.written_bytes / nominal if nominal else 0
@@ -829,7 +899,7 @@ def main() -> int:
                     help="quick=约20GiB速度摸底；full=写满全盘（确诊扩容盘）")
     ap.add_argument("--limit-gb", type=int, default=0, help="限制写入量(GiB)，用于自测")
     ap.add_argument("--out", default=None, help="报告输出目录，默认 ./reports")
-    ap.add_argument("--clean", action="store_true", help="只清理残留的测试文件夹")
+    ap.add_argument("--clean", action="store_true", help="仅清理能识别的残留测试块")
     ap.add_argument("--yes", action="store_true", help="跳过确认，用于脚本化调用")
     a = ap.parse_args()
 
@@ -842,8 +912,10 @@ def main() -> int:
         drive = pick_drive()
         if not drive:
             return 1
-    if len(drive.rstrip(":\\/")) == 1:
-        drive = drive.rstrip(":\\/") + ":"
+    if not re.fullmatch(r"[A-Za-z]:?[\\/]?", drive):
+        console.print("[red]请指定盘符，例如 E:，不能指定子目录。[/]")
+        return 1
+    drive = drive[0].upper() + ":"
 
     root = Path(drive + "\\")
     if not root.exists():
@@ -857,7 +929,11 @@ def main() -> int:
         return 1
 
     if a.clean:
-        shutil.rmtree(root / FOLDER, ignore_errors=True)
+        try:
+            clean_test_files(root / FOLDER)
+        except OSError as e:
+            console.print(f"[yellow]清理未完成，请手动检查 {root / FOLDER}。{e}[/]")
+            return 1
         console.print(f"[green]已清理 {drive}\\{FOLDER}[/]")
         return 0
 
@@ -878,7 +954,12 @@ def main() -> int:
         console.print("[bright_black]已取消[/]")
         return 0
 
-    res = run_test(dev, mode, a.limit_gb)
+    try:
+        res = run_test(dev, mode, a.limit_gb)
+    except FileExistsError:
+        console.print(f"[red]{root / FOLDER} 已存在。请检查并移走已有文件，"
+                      "或在确认没有其他测试运行后使用 --clean 清理测试块。[/]")
+        return 1
     if not res.write_speeds:
         console.print("[red]一块都没写成功，盘可能有严重故障。[/]")
         if res.aborted_reason:
@@ -894,6 +975,6 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:
-        console.print("\n[yellow]已中断。残留文件可用 --clean 清理：[/]")
+        console.print("\n[yellow]已中断。如仍有残留，可用 --clean 清理可识别的测试块：[/]")
         console.print("[bright_black]  python verify_ssd.py --drive X: --clean[/]")
         raise SystemExit(130)
